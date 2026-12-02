@@ -18,6 +18,7 @@ from fastapi import (
     Request,
     Response,
     Body,
+    Header,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import func, exists, literal, select, or_, cast, text
@@ -25,6 +26,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from datetime import datetime
 from typing import Any
 from uuid import UUID
+from urllib.parse import urlparse
 from pydantic import ConfigDict
 
 from toolmeta_harvester.db.models import ToolEmbedding, ToolMetadata
@@ -489,6 +491,7 @@ async def search_tools(
 
 async def hybrid_search(
     query: str,
+    downstream_authorization: str,
     db: AsyncSession,
     limit: int = 20,
 ) -> list[ToolMetadata]:
@@ -516,12 +519,14 @@ async def hybrid_search(
     desc_stmt = select(ToolMetadata).order_by(desc_score.asc()).limit(candidate_limit)
 
     # 3. Semantic search
+    embedding_api_key = downstream_authorization if isHttps(EMBEDDING_API) else None
     logging.info(f"Calling external embedding ep: {EMBEDDING_API}.")
     vector = (
         await asyncio.to_thread(
             embed,
             [query],
-            api_key=EMBEDDING_API_KEY,
+            # api_key=EMBEDDING_API_KEY,
+            api_key=embedding_api_key,
             api_url=EMBEDDING_API,
             model=EMBEDDING_MODEL,
             prefix="search_query: ",
@@ -597,8 +602,9 @@ async def unified_search(
     q: str = Query(..., min_length=2, max_length=2000),
     limit: int = Query(20, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
+    downstream_authorization: str | None = Header(None),
 ):
-    tools = await hybrid_search(q, db, limit)
+    tools = await hybrid_search(q, downstream_authorization, db, limit)
 
     return [
         ToolOutMin.model_validate(
@@ -859,7 +865,7 @@ def sanitize_tool_type(value: str | None) -> str | None:
     return value
 
 
-async def match_tools_semantically(match, db):
+async def match_tools_semantically(match, downstream_authorization, db):
     query = match.query
     session = db
     logging.info(f"Calling external embedding ep: {EMBEDDING_API}.")
@@ -951,17 +957,24 @@ def _create_vector_sql_query(match, vector):
     return stmt
 
 
-async def match_tools_by_dataset_description(match, db):
+def isHttps(url: str) -> bool:
+    return urlparse(url).scheme.lower() == "https"
+
+
+async def match_tools_by_dataset_description(match, downstream_authorization, db):
     key = cache_key(match.description)
 
     if (cached := cache.get(key)) is not None:
         queries = cached
     else:
+        # Only provide api_key for https endpoints else key leaks.
+        llm_api_key = downstream_authorization if isHttps(LLM_API) else None
         logger.info("Calling exteranl LLM ep.")
         queries = await ai.dataset_to_tool_queries(
             match.description,
             api_url=LLM_API,
-            api_key=LLM_API_KEY,
+            api_key=llm_api_key,
+            # api_key=LLM_API_KEY,
         )
         cache.set(cache_key(match.description), queries, expire=60 * 60 * 24 * 30)
 
@@ -970,11 +983,13 @@ async def match_tools_by_dataset_description(match, db):
         json.dumps(queries, indent=2, ensure_ascii=False),
     )
 
+    embedding_api_key = downstream_authorization if isHttps(EMBEDDING_API) else None
     logger.info(f"Calling exteranl embedding ep: {EMBEDDING_API}")
     vectors = await asyncio.to_thread(
         embed,
         [q["query"] for q in queries],
-        api_key=EMBEDDING_API_KEY,
+        # api_key=EMBEDDING_API_KEY,
+        api_key=embedding_api_key,
         api_url=EMBEDDING_API,
         model=EMBEDDING_MODEL,
         prefix="search_query: ",
@@ -1066,15 +1081,18 @@ async def match_tools_post(
         ),
     ],
     db: AsyncSession = Depends(get_db),
+    downstream_authorization: str | None = Header(None),
 ) -> list[ToolOutMin]:
     logger.debug(f"Received tool match request with body: {match}")
     match match.type:
         case "file":
             tools = await match_tools_by_file(match, db)
         case "semantic":
-            tools = await match_tools_semantically(match, db)
+            tools = await match_tools_semantically(match, downstream_authorization, db)
         case "dataset":
-            tools = await match_tools_by_dataset_description(match, db)
+            tools = await match_tools_by_dataset_description(
+                match, downstream_authorization, db
+            )
 
     # return [ToolOutMin.model_validate(tool) for tool in tools]
     return [

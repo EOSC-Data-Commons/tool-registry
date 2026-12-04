@@ -117,6 +117,5 @@ def get_embedding_endpoint() -> EndPoint:
 
 
 def get_tool_search_types() -> list:
-    # use_type_subset=true
     cfg = settings.tools
     return cfg.type_subset

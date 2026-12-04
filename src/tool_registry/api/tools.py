@@ -58,6 +58,16 @@ router = APIRouter()
 cache = Cache("cache/llm-cache")
 
 
+def as_list(value: Any) -> list[Any]:
+    if value is None:
+        return []
+
+    if isinstance(value, list):
+        return value
+
+    return [value]
+
+
 def cache_key(description: str) -> str:
     data = json.dumps(
         {
@@ -495,6 +505,13 @@ async def hybrid_search(
 ) -> list[ToolMetadata]:
 
     candidate_limit = max(limit * 5, 100)
+    tool_search_types = get_tool_search_types()
+
+    type_filters = (
+        [ToolMetadata.search_types.overlap(tool_search_types)]
+        if tool_search_types
+        else []
+    )
 
     # 1. BM25 title search
     title_score = ToolMetadata.title.op("<@>")(
@@ -504,7 +521,12 @@ async def hybrid_search(
         )
     )
 
-    title_stmt = select(ToolMetadata).order_by(title_score.asc()).limit(candidate_limit)
+    title_stmt = (
+        select(ToolMetadata)
+        .where(*type_filters)
+        .order_by(title_score.asc())
+        .limit(candidate_limit)
+    )
 
     # 2. BM25 description search
     desc_score = ToolMetadata.description.op("<@>")(
@@ -514,7 +536,12 @@ async def hybrid_search(
         )
     )
 
-    desc_stmt = select(ToolMetadata).order_by(desc_score.asc()).limit(candidate_limit)
+    desc_stmt = (
+        select(ToolMetadata)
+        .where(*type_filters)
+        .order_by(desc_score.asc())
+        .limit(candidate_limit)
+    )
 
     # 3. Semantic search
     logging.info(f"Calling external embedding ep: {EMBEDDING_API}.")
@@ -540,6 +567,7 @@ async def hybrid_search(
         .where(
             ToolEmbedding.embedding_type == EMBEDDING_TYPE,
             ToolEmbedding.embedding_model == EMBEDDING_MODEL,
+            *type_filters,
         )
         .order_by(distance)
         .limit(candidate_limit)
@@ -872,7 +900,7 @@ async def match_tools_semantically(match, db):
         prefix="search_query: ",
     )[0]
 
-    tool_search_types = get_tool_search_types()
+    tool_search_types = as_list(match.category) or get_tool_search_types()
     stmt = _create_vector_sql_query(query_vector, match.limit, tool_search_types)
 
     # Debug generated SQL
@@ -985,7 +1013,7 @@ async def match_tools_by_dataset_description(match, db):
 
     rankings = []
 
-    tool_search_types = get_tool_search_types()
+    tool_search_types = as_list(match.category) or get_tool_search_types()
     for vector in vectors:
         stmt = _create_vector_sql_query(vector, match.limit, tool_search_types)
         result = await db.scalars(stmt)

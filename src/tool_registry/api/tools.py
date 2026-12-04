@@ -36,6 +36,7 @@ from tool_registry.config import (
     get_llm_endpoint,
     get_embedding_endpoint,
     load_ai_config,
+    get_tool_search_types,
 )
 from tool_registry import ai
 
@@ -871,7 +872,8 @@ async def match_tools_semantically(match, db):
         prefix="search_query: ",
     )[0]
 
-    stmt = _create_vector_sql_query(match, query_vector)
+    tool_search_types = get_tool_search_types()
+    stmt = _create_vector_sql_query(query_vector, match.limit, tool_search_types)
 
     # Debug generated SQL
     if logger.isEnabledFor(logging.DEBUG):
@@ -895,11 +897,11 @@ async def match_tools_semantically(match, db):
     return list(result.all())
 
 
-def _create_vector_sql_query(match, vector):
+def _create_vector_sql_query(vector, limit, tool_type_filter):
     distance = ToolEmbedding.vector.cosine_distance(vector)
-    tool_type = sanitize_tool_type(match.category)
+    tool_types = tool_type_filter or []
 
-    if tool_type:
+    if tool_types:
         # This does not use HNSW index because of the pre-filtering.
         # Which means it scans all the vectors (filtered) to find the nearest.
         # With large filtered set it might become expensive to search.
@@ -915,7 +917,8 @@ def _create_vector_sql_query(match, vector):
             .where(
                 ToolEmbedding.embedding_type == EMBEDDING_TYPE,
                 ToolEmbedding.embedding_model == EMBEDDING_MODEL,
-                ToolMetadata.search_types.contains([tool_type]),
+                # ToolMetadata.search_types.contains([tool_type]),
+                ToolMetadata.search_types.overlap(tool_types),
             )
             .cte("filtered_embeddings")
             .prefix_with("MATERIALIZED")
@@ -930,7 +933,7 @@ def _create_vector_sql_query(match, vector):
                 filtered_embeddings.c.tool_id == ToolMetadata.id,
             )
             .order_by(distance)
-            .limit(match.limit)
+            .limit(limit)
         )
     else:
         # If no tool_type is defined use the fast approximate HNSW index to search
@@ -946,7 +949,7 @@ def _create_vector_sql_query(match, vector):
                 ToolEmbedding.embedding_model == EMBEDDING_MODEL,
             )
             .order_by(distance)
-            .limit(match.limit * 3)
+            .limit(limit * 3)
         )
     return stmt
 
@@ -982,8 +985,9 @@ async def match_tools_by_dataset_description(match, db):
 
     rankings = []
 
+    tool_search_types = get_tool_search_types()
     for vector in vectors:
-        stmt = _create_vector_sql_query(match, vector)
+        stmt = _create_vector_sql_query(vector, match.limit, tool_search_types)
         result = await db.scalars(stmt)
         rankings.append(list(result.all()))
 

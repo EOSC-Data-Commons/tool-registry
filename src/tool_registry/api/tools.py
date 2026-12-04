@@ -190,6 +190,8 @@ class MatchOptions(BaseModel):
 class FileToolMatchRequest(BaseModel):
     type: Literal["file"]
     inputs: list[FileInput] = Field(..., min_length=1)
+    category: str | list[str] | None = Field(default=None)
+    limit: int = Field(default=20, ge=1, le=100)
     options: MatchOptions | None = None
 
     model_config = ConfigDict(
@@ -219,7 +221,7 @@ class FileToolMatchRequest(BaseModel):
 class SemanticToolMatchRequest(BaseModel):
     type: Literal["semantic"]
     query: str = Field(..., min_length=2)
-    category: str = Field(default=None)
+    category: str | list[str] | None = Field(default=None)
     limit: int = Field(default=20, ge=1, le=100)
     model_config = ConfigDict(
         json_schema_extra={
@@ -237,7 +239,7 @@ class SemanticToolMatchRequest(BaseModel):
 class DatasetToolMatchRequest(BaseModel):
     type: Literal["dataset"]
     description: str = Field(..., min_length=2)
-    category: str = Field(default=None)
+    category: str | list[str] | None = Field(default=None)
     limit: int = Field(default=20, ge=1, le=100)
     model_config = ConfigDict(
         json_schema_extra={
@@ -876,16 +878,23 @@ async def match_tools_by_file(
     ]
 
 
-def sanitize_tool_type(value: str | None) -> str | None:
-    if not value:
-        return None
+def sanitize_tool_type(
+    value: str | list[str] | None,
+) -> list[str]:
+    types = []
 
-    value = value.strip().lower()
+    for item in as_list(value):
+        item = item.strip().lower()
 
-    if not re.fullmatch(r"[a-z0-9_-]+", value):
-        raise ValueError(f"Invalid tool type: {value!r}")
+        if not item:
+            continue
 
-    return value
+        if not re.fullmatch(r"[a-z0-9_-]+", item):
+            raise ValueError(f"Invalid tool type: {item!r}")
+
+        types.append(item)
+
+    return list(set(types))
 
 
 async def match_tools_semantically(match, db):
@@ -900,7 +909,7 @@ async def match_tools_semantically(match, db):
         prefix="search_query: ",
     )[0]
 
-    tool_search_types = as_list(match.category) or get_tool_search_types()
+    tool_search_types = sanitize_tool_type(match.category) or get_tool_search_types()
     stmt = _create_vector_sql_query(query_vector, match.limit, tool_search_types)
 
     # Debug generated SQL
@@ -1013,7 +1022,7 @@ async def match_tools_by_dataset_description(match, db):
 
     rankings = []
 
-    tool_search_types = as_list(match.category) or get_tool_search_types()
+    tool_search_types = sanitize_tool_type(match.category) or get_tool_search_types()
     for vector in vectors:
         stmt = _create_vector_sql_query(vector, match.limit, tool_search_types)
         result = await db.scalars(stmt)

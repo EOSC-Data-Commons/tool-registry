@@ -34,5 +34,3 @@ embedding_type = "description_enriched"
 
 [tools]
 type_subset=["galaxy", "scipion", "vip", "oscar", "binder", "notebook", "jupyter notebook", "jupyter", "rrp", "docker", "cernbox", "notebookapplication"]
-# type_subset=[]
-use_type_subset=true

@@ -114,3 +114,8 @@ def get_llm_endpoint() -> EndPoint:
 def get_embedding_endpoint() -> EndPoint:
     cfg = settings.ai_ep
     return EndPoint(url=cfg.embedding_api, key=cfg.embedding_api_key)
+
+
+def get_tool_search_types() -> list:
+    cfg = settings.tools
+    return cfg.type_subset

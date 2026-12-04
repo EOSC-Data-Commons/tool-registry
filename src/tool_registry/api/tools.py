@@ -36,6 +36,7 @@ from tool_registry.config import (
     get_llm_endpoint,
     get_embedding_endpoint,
     load_ai_config,
+    get_tool_search_types,
 )
 from tool_registry import ai
 
@@ -55,6 +56,16 @@ LLM_API = ai_llm_ep_config.url
 
 router = APIRouter()
 cache = Cache("cache/llm-cache")
+
+
+def as_list(value: Any) -> list[Any]:
+    if value is None:
+        return []
+
+    if isinstance(value, list):
+        return value
+
+    return [value]
 
 
 def cache_key(description: str) -> str:
@@ -179,6 +190,8 @@ class MatchOptions(BaseModel):
 class FileToolMatchRequest(BaseModel):
     type: Literal["file"]
     inputs: list[FileInput] = Field(..., min_length=1)
+    category: str | list[str] | None = Field(default=None)
+    limit: int = Field(default=20, ge=1, le=100)
     options: MatchOptions | None = None
 
     model_config = ConfigDict(
@@ -208,7 +221,7 @@ class FileToolMatchRequest(BaseModel):
 class SemanticToolMatchRequest(BaseModel):
     type: Literal["semantic"]
     query: str = Field(..., min_length=2)
-    category: str = Field(default=None)
+    category: str | list[str] | None = Field(default=None)
     limit: int = Field(default=20, ge=1, le=100)
     model_config = ConfigDict(
         json_schema_extra={
@@ -226,7 +239,7 @@ class SemanticToolMatchRequest(BaseModel):
 class DatasetToolMatchRequest(BaseModel):
     type: Literal["dataset"]
     description: str = Field(..., min_length=2)
-    category: str = Field(default=None)
+    category: str | list[str] | None = Field(default=None)
     limit: int = Field(default=20, ge=1, le=100)
     model_config = ConfigDict(
         json_schema_extra={
@@ -494,6 +507,13 @@ async def hybrid_search(
 ) -> list[ToolMetadata]:
 
     candidate_limit = max(limit * 5, 100)
+    tool_search_types = get_tool_search_types()
+
+    type_filters = (
+        [ToolMetadata.search_types.overlap(tool_search_types)]
+        if tool_search_types
+        else []
+    )
 
     # 1. BM25 title search
     title_score = ToolMetadata.title.op("<@>")(
@@ -503,7 +523,12 @@ async def hybrid_search(
         )
     )
 
-    title_stmt = select(ToolMetadata).order_by(title_score.asc()).limit(candidate_limit)
+    title_stmt = (
+        select(ToolMetadata)
+        .where(*type_filters)
+        .order_by(title_score.asc())
+        .limit(candidate_limit)
+    )
 
     # 2. BM25 description search
     desc_score = ToolMetadata.description.op("<@>")(
@@ -513,7 +538,12 @@ async def hybrid_search(
         )
     )
 
-    desc_stmt = select(ToolMetadata).order_by(desc_score.asc()).limit(candidate_limit)
+    desc_stmt = (
+        select(ToolMetadata)
+        .where(*type_filters)
+        .order_by(desc_score.asc())
+        .limit(candidate_limit)
+    )
 
     # 3. Semantic search
     logging.info(f"Calling external embedding ep: {EMBEDDING_API}.")
@@ -539,6 +569,7 @@ async def hybrid_search(
         .where(
             ToolEmbedding.embedding_type == EMBEDDING_TYPE,
             ToolEmbedding.embedding_model == EMBEDDING_MODEL,
+            *type_filters,
         )
         .order_by(distance)
         .limit(candidate_limit)
@@ -847,16 +878,23 @@ async def match_tools_by_file(
     ]
 
 
-def sanitize_tool_type(value: str | None) -> str | None:
-    if not value:
-        return None
+def sanitize_tool_type(
+    value: str | list[str] | None,
+) -> list[str]:
+    types = []
 
-    value = value.strip().lower()
+    for item in as_list(value):
+        item = item.strip().lower()
 
-    if not re.fullmatch(r"[a-z0-9_-]+", value):
-        raise ValueError(f"Invalid tool type: {value!r}")
+        if not item:
+            continue
 
-    return value
+        if not re.fullmatch(r"[a-z0-9_-]+", item):
+            raise ValueError(f"Invalid tool type: {item!r}")
+
+        types.append(item)
+
+    return list(set(types))
 
 
 async def match_tools_semantically(match, db):
@@ -871,7 +909,8 @@ async def match_tools_semantically(match, db):
         prefix="search_query: ",
     )[0]
 
-    stmt = _create_vector_sql_query(match, query_vector)
+    tool_search_types = sanitize_tool_type(match.category) or get_tool_search_types()
+    stmt = _create_vector_sql_query(query_vector, match.limit, tool_search_types)
 
     # Debug generated SQL
     if logger.isEnabledFor(logging.DEBUG):
@@ -895,11 +934,11 @@ async def match_tools_semantically(match, db):
     return list(result.all())
 
 
-def _create_vector_sql_query(match, vector):
+def _create_vector_sql_query(vector, limit, tool_type_filter):
     distance = ToolEmbedding.vector.cosine_distance(vector)
-    tool_type = sanitize_tool_type(match.category)
+    tool_types = tool_type_filter or []
 
-    if tool_type:
+    if tool_types:
         # This does not use HNSW index because of the pre-filtering.
         # Which means it scans all the vectors (filtered) to find the nearest.
         # With large filtered set it might become expensive to search.
@@ -915,7 +954,7 @@ def _create_vector_sql_query(match, vector):
             .where(
                 ToolEmbedding.embedding_type == EMBEDDING_TYPE,
                 ToolEmbedding.embedding_model == EMBEDDING_MODEL,
-                ToolMetadata.search_types.contains([tool_type]),
+                ToolMetadata.search_types.overlap(tool_types),
             )
             .cte("filtered_embeddings")
             .prefix_with("MATERIALIZED")
@@ -930,7 +969,7 @@ def _create_vector_sql_query(match, vector):
                 filtered_embeddings.c.tool_id == ToolMetadata.id,
             )
             .order_by(distance)
-            .limit(match.limit)
+            .limit(limit)
         )
     else:
         # If no tool_type is defined use the fast approximate HNSW index to search
@@ -946,7 +985,7 @@ def _create_vector_sql_query(match, vector):
                 ToolEmbedding.embedding_model == EMBEDDING_MODEL,
             )
             .order_by(distance)
-            .limit(match.limit * 3)
+            .limit(limit * 3)
         )
     return stmt
 
@@ -982,8 +1021,9 @@ async def match_tools_by_dataset_description(match, db):
 
     rankings = []
 
+    tool_search_types = sanitize_tool_type(match.category) or get_tool_search_types()
     for vector in vectors:
-        stmt = _create_vector_sql_query(match, vector)
+        stmt = _create_vector_sql_query(vector, match.limit, tool_search_types)
         result = await db.scalars(stmt)
         rankings.append(list(result.all()))
 

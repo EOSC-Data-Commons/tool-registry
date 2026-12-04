@@ -954,7 +954,6 @@ def _create_vector_sql_query(vector, limit, tool_type_filter):
             .where(
                 ToolEmbedding.embedding_type == EMBEDDING_TYPE,
                 ToolEmbedding.embedding_model == EMBEDDING_MODEL,
-                # ToolMetadata.search_types.contains([tool_type]),
                 ToolMetadata.search_types.overlap(tool_types),
             )
             .cte("filtered_embeddings")

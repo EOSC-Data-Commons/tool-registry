@@ -1127,11 +1127,14 @@ async def match_tools_post(
         case "dataset":
             tools = await match_tools_by_dataset_description(match, db)
 
-    # return [ToolOutMin.model_validate(tool) for tool in tools]
-    return [
+    found_tools = [
         ToolOutMin.model_validate(
             tool,
             context={"types": extract_all_types(tool)},
         )
         for tool in tools
     ]
+
+    logger.debug(f"Found tools: {found_tools}")
+
+    return found_tools

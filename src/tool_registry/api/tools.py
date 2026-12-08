@@ -52,6 +52,7 @@ EMBEDDING_API = ai_embedding_ep_config.url
 EMBEDDING_API_KEY = ai_embedding_ep_config.key
 LLM_API_KEY = ai_llm_ep_config.key
 LLM_API = ai_llm_ep_config.url
+MIN_SEMANTIC_QUERY_WORDS = 5
 
 
 router = APIRouter()
@@ -545,49 +546,60 @@ async def hybrid_search(
         .limit(candidate_limit)
     )
 
+    statements = [
+        # sql query, ranking weight
+        (title_stmt, 2.0),
+        (desc_stmt, 1.0),
+    ]
+
     # 3. Semantic search
-    logging.info(f"Calling external embedding ep: {EMBEDDING_API}.")
-    vector = (
-        await asyncio.to_thread(
-            embed,
-            [query],
-            api_key=EMBEDDING_API_KEY,
-            api_url=EMBEDDING_API,
-            model=EMBEDDING_MODEL,
-            prefix="search_query: ",
-        )
-    )[0]
+    if len(query.split()) >= MIN_SEMANTIC_QUERY_WORDS:
+        logging.info(f"Calling external embedding ep: {EMBEDDING_API}.")
+        vector = (
+            await asyncio.to_thread(
+                embed,
+                [query],
+                api_key=EMBEDDING_API_KEY,
+                api_url=EMBEDDING_API,
+                model=EMBEDDING_MODEL,
+                prefix="search_query: ",
+            )
+        )[0]
 
-    distance = ToolEmbedding.vector.cosine_distance(vector)
+        distance = ToolEmbedding.vector.cosine_distance(vector)
 
-    semantic_stmt = (
-        select(ToolMetadata)
-        .join(
-            ToolEmbedding,
-            ToolEmbedding.tool_id == ToolMetadata.id,
+        semantic_stmt = (
+            select(ToolMetadata)
+            .join(
+                ToolEmbedding,
+                ToolEmbedding.tool_id == ToolMetadata.id,
+            )
+            .where(
+                ToolEmbedding.embedding_type == EMBEDDING_TYPE,
+                ToolEmbedding.embedding_model == EMBEDDING_MODEL,
+                *type_filters,
+            )
+            .order_by(distance)
+            .limit(candidate_limit)
         )
-        .where(
-            ToolEmbedding.embedding_type == EMBEDDING_TYPE,
-            ToolEmbedding.embedding_model == EMBEDDING_MODEL,
-            *type_filters,
-        )
-        .order_by(distance)
-        .limit(candidate_limit)
-    )
+        statements.append((semantic_stmt, 1.5))
+    else:
+        logging.debug("Skipping semantic search: query too short.")
 
     # 4. Collect ranked results
     rankings = []
 
-    for stmt in (title_stmt, desc_stmt, semantic_stmt):
+    for stmt, weight in statements:
         result = await db.scalars(stmt)
-        rankings.append(result.all())
+        for r in result.all():
+            logging.info(f"tool {r.title} with types {r.search_types}")
+        rankings.append((result.all(), weight))
 
     # 5. Reciprocal Rank Fusion
-    weights = [2.0, 1.0, 1.5]
     scores = defaultdict(float)
     tools = {}
 
-    for ranking, weight in zip(rankings, weights):
+    for ranking, weight in rankings:
         seen = set()
 
         for rank, tool in enumerate(ranking, start=1):
@@ -611,7 +623,6 @@ async def hybrid_search(
 
     ranked_ids = sorted(
         scores,
-        # key=scores.get,
         key=rank_key,
         reverse=True,
     )

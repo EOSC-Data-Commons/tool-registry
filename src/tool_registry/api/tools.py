@@ -592,7 +592,7 @@ async def hybrid_search(
     for stmt, weight in statements:
         result = await db.scalars(stmt)
         for r in result.all():
-            logging.info(f"tool {r.title} with types {r.search_types}")
+            logging.debug(f"tool {r.title} with types {r.search_types}")
         rankings.append((result.all(), weight))
 
     # 5. Reciprocal Rank Fusion

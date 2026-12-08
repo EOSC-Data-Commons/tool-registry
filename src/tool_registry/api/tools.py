@@ -1135,6 +1135,12 @@ async def match_tools_post(
         for tool in tools
     ]
 
-    logger.debug(f"Found tools: {found_tools}")
+    logger.debug(
+        "Response body:\n%s",
+        json.dumps(
+            [tool.model_dump(mode="json", by_alias=True) for tool in found_tools],
+            indent=2,
+        ),
+    )
 
     return found_tools

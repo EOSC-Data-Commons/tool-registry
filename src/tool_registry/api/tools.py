@@ -586,29 +586,90 @@ async def hybrid_search(
     else:
         logging.debug("Skipping semantic search: query too short.")
 
-    # 4. Collect ranked results
+    # 4. Execute search statements and collect ranked results
     rankings = []
 
-    for stmt, weight in statements:
+    logging.debug(
+        "Starting hybrid search: query=%r, limit=%s, statements=%s",
+        query,
+        limit,
+        len(statements),
+    )
+
+    for index, (stmt, weight) in enumerate(statements, start=1):
+        logging.debug(
+            "Executing statement %d: weight=%s",
+            index,
+            weight,
+        )
+        logging.debug("SQL: %s", stmt)
+        logging.debug("Parameters: %s", stmt.compile().params)
+
         result = await db.scalars(stmt)
-        for r in result.all():
-            logging.debug(f"tool {r.title} with types {r.search_types}")
-        rankings.append((result.all(), weight))
+        rows = result.all()
+
+        logging.debug(
+            "Statement %d returned %d tools",
+            index,
+            len(rows),
+        )
+
+        for rank, tool in enumerate(rows, start=1):
+            logging.debug(
+                "Statement %d: rank=%d, id=%s, title=%r, types=%s",
+                index,
+                rank,
+                tool.id,
+                tool.title,
+                tool.search_types,
+            )
+
+        rankings.append((rows, weight))
+
+    logging.debug(
+        "Collected %d rankings containing %d total results",
+        len(rankings),
+        sum(len(ranking) for ranking, _ in rankings),
+    )
 
     # 5. Reciprocal Rank Fusion
     scores = defaultdict(float)
     tools = {}
 
-    for ranking, weight in rankings:
+    for index, (ranking, weight) in enumerate(rankings, start=1):
         seen = set()
+
+        logging.debug(
+            "Processing ranking %d: tools=%d, weight=%s",
+            index,
+            len(ranking),
+            weight,
+        )
 
         for rank, tool in enumerate(ranking, start=1):
             if tool.id in seen:
+                logging.debug(
+                    "Skipping duplicate tool: id=%s, title=%r",
+                    tool.id,
+                    tool.title,
+                )
                 continue
 
             seen.add(tool.id)
-            scores[tool.id] += weight / (60 + rank)
+
+            contribution = weight / (60 + rank)
+            scores[tool.id] += contribution
             tools[tool.id] = tool
+
+            logging.debug(
+                "RRF: title=%r, rank=%d, contribution=%.6f, total_score=%.6f",
+                tool.title,
+                rank,
+                contribution,
+                scores[tool.id],
+            )
+
+    logging.debug("RRF produced %d unique tools", len(tools))
 
     # 6. Prioritise exact title matches
     def rank_key(tool_id):
@@ -627,7 +688,27 @@ async def hybrid_search(
         reverse=True,
     )
 
-    return [tools[id] for id in ranked_ids[:limit]]
+    final_tools = [tools[tool_id] for tool_id in ranked_ids[:limit]]
+
+    logging.debug("Total ranked tools: %d", len(ranked_ids))
+    logging.debug("Returning %d tools", len(final_tools))
+
+    for rank, tool in enumerate(final_tools, start=1):
+        logging.debug(
+            "Final result: rank=%d, id=%s, title=%r, "
+            "score=%.6f, exact_match=%s, types=%s",
+            rank,
+            tool.id,
+            tool.title,
+            scores[tool.id],
+            rank_key(tool.id)[0],
+            tool.search_types,
+        )
+
+    if not final_tools:
+        logging.warning("No tools found for query=%r", query)
+
+    return final_tools
 
 
 @router.get(

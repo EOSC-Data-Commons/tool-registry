@@ -710,51 +710,6 @@ async def hybrid_search(
 
     return final_tools
 
-    # # 4. Collect ranked results
-    # rankings = []
-    #
-    # for stmt, weight in statements:
-    #     result = await db.scalars(stmt)
-    #     for r in result.all():
-    #         logging.debug(f"tool {r.title} with types {r.search_types}")
-    #     rankings.append((result.all(), weight))
-    #
-    # # 5. Reciprocal Rank Fusion
-    # scores = defaultdict(float)
-    # tools = {}
-    #
-    # for ranking, weight in rankings:
-    #     seen = set()
-    #
-    #     for rank, tool in enumerate(ranking, start=1):
-    #         if tool.id in seen:
-    #             continue
-    #
-    #         seen.add(tool.id)
-    #         scores[tool.id] += weight / (60 + rank)
-    #         tools[tool.id] = tool
-    #
-    # # 6. Prioritise exact title matches
-    # def rank_key(tool_id):
-    #     tool = tools[tool_id]
-    #
-    #     exact = (
-    #         tool.title is not None
-    #         and tool.title.strip().casefold() == query.strip().casefold()
-    #     )
-    #
-    #     return (exact, scores[tool_id])
-    #
-    # ranked_ids = sorted(
-    #     scores,
-    #     key=rank_key,
-    #     reverse=True,
-    # )
-    #
-    # logging.debug(ranked_ids)
-    #
-    # return [tools[id] for id in ranked_ids[:limit]]
-
 
 @router.get(
     "/search",
